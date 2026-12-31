@@ -97,7 +97,7 @@ The scheduled checker verifies:
 - chapters with events in the next six months also appear on the BSides Global event search for their city
 - matching BSides Global event pages have not drifted on title, date, or venue where the local sources expose venue details
 
-The GitHub Actions workflow uses a single `content-drift` label for the automated issue it opens on failure.
+The GitHub Actions workflow uses a single `content-drift` label for the automated issue it opens on failure. Missing chapter-title findings include the HTTP status, content type, response size, final URL (without query string), and a bounded HTML title to help diagnose unexpected upstream responses.
 
 Operational safeguards:
 

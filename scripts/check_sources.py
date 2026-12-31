@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import html
 import json
 import re
 import subprocess
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urlsplit, urlunsplit
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +38,15 @@ class ChapterCheck:
 
 
 @dataclass(frozen=True)
+class FetchResponse:
+    text: str
+    status: str
+    content_type: str
+    size: str
+    final_url: str
+
+
+@dataclass(frozen=True)
 class Finding:
     category: str
     source: str
@@ -49,8 +60,8 @@ CHAPTERS: tuple[ChapterCheck, ...] = (
         city_search="Oslo",
         local_url="https://bsidesoslo.no/",
         venue_url=None,
-        no_text="29. oktober 2026 · Vulkan Arena",
-        en_text="October 29, 2026 · Vulkan Arena",
+        no_text="Neste arrangement ikke annonsert",
+        en_text="Next event not announced",
         event_date_iso="2026-10-29",
         location_display="Vulkan Arena",
         local_clue_groups=(
@@ -64,8 +75,8 @@ CHAPTERS: tuple[ChapterCheck, ...] = (
         city_search="Kristiansand",
         local_url="https://bsideskrs.no/",
         venue_url=None,
-        no_text="5. juni 2026 · Noroff i Kristiansand",
-        en_text="June 5, 2026 · Noroff in Kristiansand",
+        no_text="Neste arrangement ikke annonsert",
+        en_text="Next event not announced",
         event_date_iso="2026-06-05",
         location_display="Noroff",
         local_clue_groups=(
@@ -111,7 +122,8 @@ def squeeze_spaces(text: str) -> str:
     return re.sub(r"\s+", "", text).casefold()
 
 
-def fetch_text(url: str) -> str:
+def fetch_response(url: str) -> FetchResponse:
+    marker = "\n__BSIDES_CURL_METADATA__"
     result = subprocess.run(
         [
             "curl",
@@ -124,6 +136,8 @@ def fetch_text(url: str) -> str:
             "--show-error",
             "--user-agent",
             USER_AGENT,
+            "--write-out",
+            marker + "%{json}",
             url,
         ],
         capture_output=True,
@@ -135,7 +149,39 @@ def fetch_text(url: str) -> str:
     if result.returncode != 0:
         detail = result.stderr.strip() or f"curl exited with status {result.returncode}"
         raise RuntimeError(detail)
-    return result.stdout
+    body, separator, raw_metadata = result.stdout.rpartition(marker)
+    if not separator:
+        raise RuntimeError("curl did not return response metadata")
+    try:
+        metadata = json.loads(raw_metadata)
+        final_url = urlsplit(metadata.get("url_effective") or url)
+        # Do not publish redirect query strings or credentials in issue reports.
+        safe_url = urlunsplit((final_url.scheme, final_url.hostname or "", final_url.path, "", ""))
+        return FetchResponse(
+            text=body,
+            status=str(metadata.get("http_code", "unknown")),
+            content_type=str(metadata.get("content_type") or "unknown"),
+            size=str(metadata.get("size_download", "unknown")),
+            final_url=safe_url,
+        )
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeError("curl returned invalid response metadata") from exc
+
+
+def fetch_text(url: str) -> str:
+    return fetch_response(url).text
+
+
+def response_diagnostics(response: FetchResponse) -> str:
+    title_match = re.search(r"<title\b[^>]*>(.*?)</title\s*>", response.text, re.IGNORECASE | re.DOTALL)
+    title = normalize(html.unescape(re.sub(r"<[^>]*>", "", title_match.group(1)))) if title_match else "not found"
+    # Bound and escape server-controlled text before including it in a GitHub issue.
+    def safe(value: str, limit: int = 200) -> str:
+        return re.sub(r"[\x00-\x1f\x7f`]", " ", value)[:limit]
+
+    return (f"HTTP {safe(response.status)}, content type `{safe(response.content_type)}`, "
+            f"downloaded bytes `{safe(response.size)}`, final URL `{safe(response.final_url)}`, "
+            f"HTML title `{safe(title)}`")
 
 
 def load_text(path: Path) -> str:
@@ -381,7 +427,8 @@ def compare_global_event_page(
 
 def check_local_and_global_event_state(chapter: ChapterCheck, findings: list[Finding]) -> None:
     try:
-        local_html = fetch_text(chapter.local_url)
+        response = fetch_response(chapter.local_url)
+        local_html = response.text
     except FETCH_EXCEPTIONS as exc:
         add_finding(findings, "Local chapter site", chapter.local_url, f"Fetch failed: {exc}")
         return
@@ -404,7 +451,7 @@ def check_local_and_global_event_state(chapter: ChapterCheck, findings: list[Fin
             findings,
             "Local chapter site",
             chapter.local_url,
-            f"Missing chapter title `{chapter.title}`",
+            f"Missing chapter title `{chapter.title}`. Response: {response_diagnostics(response)}",
         )
 
     if not is_past_event(chapter):
